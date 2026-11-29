@@ -129,7 +129,9 @@ def is_link_path(path):
 
 
 def _fingerprint(info):
-    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
+    # Windows derives the execute bits from the extension, which renames can change.
+    mode = info.st_mode & ~0o111 if os.name == "nt" else info.st_mode
+    return info.st_dev, info.st_ino, mode, info.st_size, info.st_mtime_ns
 
 
 def read_top_level(root, mode, excluded=()):
@@ -144,7 +146,8 @@ def read_top_level(root, mode, excluded=()):
                 or entry.name.lower() in {"desktop.ini", "thumbs.db"}
                 or entry.name.startswith(".folder-tidy-")):
             continue
-        info = entry.stat(follow_symlinks=False)
+        # Windows DirEntry.stat omits the file identity used to detect stale plans.
+        info = os.lstat(entry.path)
         is_dir = stat.S_ISDIR(info.st_mode)
         if _link(info):
             yield PlanItem(entry.path, None, "invalid", "不处理符号链接或目录联接", is_dir)

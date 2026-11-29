@@ -162,8 +162,9 @@ class OperationPlanTests(unittest.TestCase):
     def test_chain_restores_original_names_if_a_later_step_fails(self):
         from tidy_plan import _transfer
 
-        sheet = self.workbook(("旧名称", "新名称"), ("A", "B"), ("B", "C"), ("other", "done"))
-        self.write_files("A.txt", "B.txt", "other.txt")
+        # Windows derives executable mode bits from the .cmd extension.
+        sheet = self.workbook(("旧名称", "新名称"), ("A", "B.cmd"), ("B.cmd", "C.txt"), ("other", "done"))
+        self.write_files("A.txt", "B.cmd", "other.txt")
         plan = tool.plan_rename(sheet, self.source, mode="files", log=discard)
 
         def fail_last_link(source, destination, is_dir, action):
@@ -175,11 +176,12 @@ class OperationPlanTests(unittest.TestCase):
             result = tool.execute_plan(plan, log=discard)
 
         self.assertEqual((result.succeeded, result.failed), (1, 2))
-        self.assertEqual(self.read_files(self.source), {"A.txt": "A.txt", "B.txt": "B.txt", "done.txt": "other.txt"})
+        self.assertEqual(self.read_files(self.source), {"A.txt": "A.txt", "done.txt": "other.txt"})
+        self.assertEqual((self.source / "B.cmd").read_text(encoding="utf-8"), "B.cmd")
         self.assertFalse(list(self.source.glob(".folder-tidy-rename-*")))
         records = [json.loads(line) for line in Path(result.journal_path).read_text(encoding="utf-8").splitlines()]
         self.assertEqual({Path(record["source"]).name for record in records if record["event"] == "restored"},
-                         {"A.txt", "B.txt"})
+                         {"A.txt", "B.cmd"})
 
     def test_group_report_preserves_existing_destination_and_records_success(self):
         self.write_files("roads.shp", "roads.dbf", "notes.txt")

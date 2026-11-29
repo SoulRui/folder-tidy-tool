@@ -27,7 +27,21 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt 'PyInstaller==6.22.3'
       - name: Run source tests
-        run: python -m unittest discover -v
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'folder-tidy-source-tests.log'
+          python -m unittest discover -v 2>&1 | Tee-Object -FilePath $log
+          $testExit = $LASTEXITCODE
+          if ($testExit -ne 0) {
+            Add-Content $env:GITHUB_STEP_SUMMARY '### Windows source tests failed' -Encoding utf8
+            Add-Content $env:GITHUB_STEP_SUMMARY '```text' -Encoding utf8
+            Get-Content $log -Tail 160 | Add-Content $env:GITHUB_STEP_SUMMARY -Encoding utf8
+            Add-Content $env:GITHUB_STEP_SUMMARY '```' -Encoding utf8
+            Select-String -Path $log -Pattern '^(FAIL|ERROR): ' | ForEach-Object {
+              Write-Output "::error::$($_.Line)"
+            }
+          }
+          exit $testExit
       - name: Build GUI and console executables
         run: python -m PyInstaller --clean --noconfirm '文件夹整理工具.spec'
       - name: Smoke test bundled applications

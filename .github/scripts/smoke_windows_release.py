@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 import openpyxl
 
@@ -62,7 +63,7 @@ def check_desktop_window(executable, version, appdata):
 
 def check_release(gui, cli):
     with tempfile.TemporaryDirectory(prefix="folder tidy 示例 ") as temp_dir:
-        root = Path(temp_dir)
+        root = Path(temp_dir).resolve()
         source = root / "输入目录"
         folder = source / "DEMO-001 外业照片"
         folder.mkdir(parents=True)
@@ -114,5 +115,13 @@ def check_release(gui, cli):
 
 if __name__ == "__main__":
     gui_path, cli_path = (Path(arg).resolve() for arg in sys.argv[1:])
-    check_release(gui_path, cli_path)
+    try:
+        check_release(gui_path, cli_path)
+    except Exception as error:
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a", encoding="utf-8") as stream:
+                stream.write(f"### Windows executable smoke failed\n\n```text\n{traceback.format_exc()}```\n")
+            message = str(error).split("\n", 1)[0].replace("%", "%25")
+            print(f"::error::Windows executable smoke failed: {message}", flush=True)
+        raise
     print("Bundled executables passed the classification, scan, rename and grouping smoke checks.")
