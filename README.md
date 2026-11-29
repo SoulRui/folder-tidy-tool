@@ -190,7 +190,7 @@ pyinstaller --clean "文件夹整理工具.spec"
 
 命令退出码为 `0` 时，请查看输出中的跳过项和冲突。运行或报告错误返回 `1`，用法错误返回 `2`。
 
-在终端中请使用带 `-cli.exe` 的命令行版，或运行 `python folder_tidy_tool.py ...`。
+在终端中请使用带 `-cli.exe` 的命令行版，或运行 `python folder_tidy_tool.py ...`。命令行输出使用 UTF-8。
 
 ### 项目结构
 
@@ -349,7 +349,7 @@ Add `--dry-run` to classify, rename, or group to preview file operations without
 
 Exit code `0` can include skipped items or destination conflicts. Check the command output for details. Input, execution, or report errors return `1`, and argument errors return `2`.
 
-Use the `-cli.exe` executable or `python folder_tidy_tool.py ...` from a terminal.
+Use the `-cli.exe` executable or `python folder_tidy_tool.py ...` from a terminal. Command output is encoded as UTF-8.
 
 ### Project layout
 

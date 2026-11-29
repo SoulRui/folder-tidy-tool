@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,21 @@ class OperationPlanTests(unittest.TestCase):
             entry.name: entry.read_text(encoding="utf-8")
             for entry in directory.glob("*.txt")
         }
+
+    def test_cli_scan_reports_success_under_a_legacy_terminal_encoding(self):
+        self.write_files("现场照片.txt")
+        listing = self.root / "目录清单.xlsx"
+        result = subprocess.run(
+            [sys.executable, str(APP), "scan", str(self.source), str(listing)],
+            env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("清单已保存", result.stdout)
+        self.assertTrue(listing.is_file())
 
     def test_classification_plan_and_listing_have_same_destination(self):
         sheet = self.workbook(("编号", "一级", "二级"), ("DEMO-001", "项目", "外业"))

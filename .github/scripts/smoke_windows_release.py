@@ -17,14 +17,18 @@ import openpyxl
 REPO = Path(__file__).resolve().parents[2]
 
 
-def run(executable, *args, capture_output=False):
-    return subprocess.run(
+def run(executable, *args):
+    result = subprocess.run(
         [str(executable), *map(str, args)],
-        capture_output=capture_output,
-        check=True,
+        capture_output=True,
         encoding="utf-8",
+        errors="replace",
         timeout=90,
     )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeError(f"{executable.name} {args[0]} exited {result.returncode}: {detail}")
+    return result
 
 
 def check_desktop_window(executable, version, appdata):
@@ -73,7 +77,7 @@ def check_release(gui, cli):
         classify = ("classify", workbook, source, "dirs", "copy", output)
         planned_file = output / "示例项目" / "区域A" / "有树" / folder.name / "photo.txt"
 
-        result = run(cli, *classify, "--dry-run", "--json", capture_output=True)
+        result = run(cli, *classify, "--dry-run", "--json")
         plan = json.loads(result.stdout)
         if os.environ.get("GITHUB_REF_TYPE") == "tag":
             tag = os.environ["GITHUB_REF_NAME"]
@@ -94,7 +98,8 @@ def check_release(gui, cli):
         assert (folder / "photo.txt").is_file(), "Copy mode moved the source file"
 
         listing_path = root / "目录清单.xlsx"
-        run(cli, "scan", output, listing_path)
+        result = run(cli, "scan", output, listing_path)
+        assert "清单已保存" in result.stdout, result.stdout
         listing = openpyxl.load_workbook(listing_path, read_only=True)
         try:
             assert any(row[1] == "photo.txt" for row in listing.active.values)

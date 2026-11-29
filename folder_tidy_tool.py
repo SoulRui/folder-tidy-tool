@@ -720,6 +720,11 @@ def main(argv=None):
         run_gui()
         return 0
 
+    # Frozen Windows CLI processes can inherit a legacy encoding for redirected output.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+
     parser = argparse.ArgumentParser(description=f"{APP_NAME} {APP_VERSION}")
     parser.add_argument("--version", action="version", version=f"Folder Tidy Tool {APP_VERSION}")
     commands = parser.add_subparsers(dest="command", required=True)
