@@ -76,7 +76,7 @@ class FileNumberMatchingTests(unittest.TestCase):
         self.assertEqual(tool.match_file_key("146.JPG", mapping), "146号")
 
     def test_classify_moves_files_using_number_before_parentheses(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp_dir:
+        with tempfile.TemporaryDirectory() as temp_dir:
             excel_path = os.path.join(temp_dir, "分类表.xlsx")
             work_dir = os.path.join(temp_dir, "待处理")
             os.makedirs(work_dir)
@@ -109,6 +109,8 @@ class FileNumberMatchingTests(unittest.TestCase):
     def test_all_current_photo_names(self):
         excel_path = os.path.join(ROOT, "局里文件夹分类方式.xlsx")
         work_dir = os.path.join(ROOT, "待处理的文件")
+        if not os.path.isfile(excel_path) or not os.path.isdir(work_dir):
+            self.skipTest("未提供本地照片和分类表，跳过实物数据核验")
         mapping = tool.load_classification(excel_path, log=lambda message: None)
         filenames = sorted(
             name for name in os.listdir(work_dir)

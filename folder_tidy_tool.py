@@ -33,12 +33,25 @@ import os
 import re
 import sys
 import json
-import shutil
 import threading
 import traceback
+from dataclasses import replace
 from datetime import datetime
 
+from tidy_plan import (
+    Plan,
+    append_text_row,
+    check_plan,
+    execute_plan,
+    is_link_path,
+    operation_roots,
+    read_top_level,
+    save_workbook,
+    valid_component,
+)
+
 APP_NAME = "文件夹整理工具"
+APP_VERSION = "1.1.0"
 FAIL_DIR_NAME = "整理失败"
 
 
@@ -137,12 +150,42 @@ def _cell_to_name(v):
     return str(v).strip()
 
 
-def load_classification(excel_path, log=print):
-    """读取分类 Excel，返回 {原文件夹名: [一级, 二级, ...]}（空层级为 None，按层级排序）"""
+def _duplicate_rules(rules, canonical):
+    """Keep the first spelling and flag any conflicting values for the same key."""
+    mapping = {}
+    first = {}
+    collisions = set()
+    warnings = []
+    for name, value, row in rules:
+        normal = canonical(name)
+        if normal in first:
+            original, prior_value, prior_row = first[normal]
+            if value != prior_value:
+                collisions.add(normal)
+                warnings.append(f"第 {prior_row}、{row} 行的「{original} / {name}」规则不同，请修正重复编号或名称")
+            else:
+                warnings.append(f"第 {row} 行的「{name}」重复，使用第 {prior_row} 行规则")
+        else:
+            first[normal] = (name, value, row)
+        mapping.setdefault(name, value)
+    invalid = {name for name in mapping if canonical(name) in collisions}
+    return mapping, invalid, tuple(warnings)
+
+
+def _load_classification(excel_path, log):
     import openpyxl
-    wb = openpyxl.load_workbook(excel_path, data_only=True)
+
+    with open(excel_path, "rb") as stream:
+        workbook = openpyxl.load_workbook(stream, data_only=True)
+    try:
+        return _classification_rules(workbook, log)
+    finally:
+        workbook.close()
+
+
+def _classification_rules(workbook, log):
     last_err = None
-    for ws in wb.worksheets:  # 逐个 Sheet 尝试，取第一个能识别表头的
+    for ws in workbook.worksheets:  # 逐个 Sheet 尝试，取第一个能识别表头的
         try:
             header_row, id_col, level_cols = find_header(ws)
         except ValueError as e:
@@ -152,8 +195,8 @@ def load_classification(excel_path, log=print):
         log(f"使用 Sheet「{ws.title}」，表头在第 {header_row} 行")
         log(f"识别列：编号列=「{header[id_col]}」，层级列="
             + "、".join(f"「{header[ci]}」(第{lv}级)" for lv, ci in level_cols))
-        mapping = {}
-        for row in ws.iter_rows(min_row=header_row + 1, values_only=True):
+        rules = []
+        for row_index, row in enumerate(ws.iter_rows(min_row=header_row + 1, values_only=True), header_row + 1):
             name = _cell_to_name(row[id_col] if id_col < len(row) else None)
             if not name:
                 continue
@@ -161,9 +204,19 @@ def load_classification(excel_path, log=print):
             for _, ci in level_cols:
                 lv = _cell_to_name(row[ci] if ci < len(row) else None)
                 levels.append(lv if lv else None)
-            mapping[name] = levels
-        return mapping
+            rules.append((name, levels, row_index))
+        if rules:
+            return _duplicate_rules(rules, _classification_key)
+        last_err = ValueError(f"工作表「{ws.title}」中没有有效的分类编号")
     raise ValueError(str(last_err) if last_err else "Excel 中没有可用的 Sheet")
+
+
+def load_classification(excel_path, log=print):
+    """读取分类 Excel，返回 {原文件夹名: [一级, 二级, ...]}。"""
+    mapping, _, warnings = _load_classification(excel_path, log)
+    for warning in warnings:
+        log(warning)
+    return mapping
 
 
 def deepest_path(levels):
@@ -173,6 +226,7 @@ def deepest_path(levels):
 
 NUMERIC_KEY_RE = re.compile(r"^第?\s*(\d+)(?:\s*号(?:\s*图斑)?)?$")
 EXPLICIT_NUMBER_RE = re.compile(r"(?<!\d)(\d+)\s*号")
+NUMBER_TOKEN_RE = re.compile(r"\d+")
 TEMPORAL_RES = (
     re.compile(r"(?<!\d)(?:19|20)\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*[日号]?"),
     re.compile(r"(?<!\d)(?:19|20)\d{2}[-/.]\d{1,2}(?:[-/.]\d{1,2})?"),
@@ -190,58 +244,17 @@ def numeric_key(key):
     return match.group(1) if match else None
 
 
+def _classification_key(name):
+    number = numeric_key(name)
+    return (number is not None, number if number is not None else name.casefold())
+
+
 def remove_temporal_values(name):
     """遮蔽年月日和独立年份，避免其中的数字被误认为业务编号。"""
     cleaned = name
     for pattern in TEMPORAL_RES:
         cleaned = pattern.sub(" ", cleaned)
     return cleaned
-
-
-def match_key(name, mapping):
-    """按名称中的有效编号匹配分类表，不从年份、日期或长数字中截取编号。
-
-    优先完全相等，其次识别“146号图斑”中的完整编号 146。存在明确编号但
-    分类表没有该编号时直接判为未匹配，不再回退到其他片段。无明确编号时，
-    数字编号按完整数字边界匹配，非数字编号仍沿用包含匹配。
-    """
-    if not name:
-        return None
-    if name in mapping:
-        return name
-    ln = name.lower()
-    for key in mapping:
-        if key.lower() == ln:
-            return key
-
-    explicit_numbers = [
-        match.group(1) for match in EXPLICIT_NUMBER_RE.finditer(name)
-        if not re.search(r"月\s*$", name[:match.start()])
-    ]
-    if explicit_numbers:
-        for number in explicit_numbers:
-            for key in mapping:
-                if numeric_key(key) == number:
-                    return key
-        return None
-
-    cleaned = remove_temporal_values(name)
-    cleaned_lower = cleaned.lower()
-    best_key = None
-    best_length = -1
-    for key in mapping:
-        number = numeric_key(key)
-        if number is not None:
-            matched = re.search(rf"(?<!\d){re.escape(number)}(?!\d)", cleaned)
-            key_length = len(number)
-        else:
-            key_lower = key.lower()
-            matched = key_lower and key_lower in cleaned_lower
-            key_length = len(key_lower)
-        if matched and key_length > best_length:
-            best_key = key
-            best_length = key_length
-    return best_key
 
 
 TRAILING_PAREN_RE = re.compile(r"\s*[(（][^()（）]*[)）]\s*$")
@@ -257,222 +270,182 @@ def strip_trailing_parenthetical(name):
         base = stripped
 
 
+class _ClassificationMatcher:
+    def __init__(self, mapping):
+        self.mapping = mapping
+        self.exact = {}
+        self.numbers = {}
+        self.text = []
+        for position, key in enumerate(mapping):
+            lower = key.lower()
+            self.exact.setdefault(lower, key)
+            number = numeric_key(key)
+            if number is not None:
+                self.numbers.setdefault(number, (len(number), -position, key))
+            elif lower:
+                self.text.append((lower, (len(lower), -position, key)))
+
+    def match(self, name):
+        if not name:
+            return None
+        if name in self.mapping:
+            return name
+        lower = name.lower()
+        if lower in self.exact:
+            return self.exact[lower]
+
+        explicit = False
+        for match in EXPLICIT_NUMBER_RE.finditer(name):
+            if re.search(r"月\s*$", name[:match.start()]):
+                continue
+            explicit = True
+            number = match.group(1)
+            if number in self.numbers:
+                return self.numbers[number][2]
+        if explicit:
+            return None
+
+        cleaned = remove_temporal_values(name)
+        matches = [self.numbers[number] for number in NUMBER_TOKEN_RE.findall(cleaned) if number in self.numbers]
+        cleaned_lower = cleaned.lower()
+        matches.extend(rank for label, rank in self.text if label in cleaned_lower)
+        # Longest identifier wins, with worksheet order breaking equal-length ties.
+        return max(matches)[2] if matches else None
+
+    def match_file(self, filename):
+        stem = os.path.splitext(filename)[0].strip()
+        base = strip_trailing_parenthetical(stem)
+        key = self.match(base)
+        if key is None and base == stem:
+            # Preserve rules containing the extension without reintroducing a
+            # stripped duplicate suffix into the search.
+            return self.match(filename)
+        return key
+
+
+def match_key(name, mapping):
+    """按完整有效编号匹配名称；明确编号不在表中时不回退。"""
+    return _ClassificationMatcher(mapping).match(name)
+
+
 def match_file_key(filename, mapping):
-    """按文件名中的有效编号匹配；末尾重复项括号不参与编号识别。"""
-    stem = os.path.splitext(filename)[0].strip()
-    base = strip_trailing_parenthetical(stem)
-    key = match_key(base, mapping)
-    if key is None and base == stem:
-        # 保留原有对“分类表编号包含扩展名”的兼容；有重复项括号时不再回退，
-        # 否则括号中的数字会再次参与匹配。
-        return match_key(filename, mapping)
-    return key
+    """按有效编号匹配文件名，忽略末尾的重复项括号。"""
+    return _ClassificationMatcher(mapping).match_file(filename)
 
 
 # ---------------------------------------------------------------- 功能一：分类整理
 
-def classify(excel_path, work_dir, mode="both", action="move", out_dir=None, log=print):
-    """mode: 'dirs' 只整理文件夹；'files' 只整理文件；'both' 两者都整理
-    action: 'move' 移动（在待处理文件夹内整理）；'copy' 复制到新目录（需 out_dir）"""
-    import openpyxl
-    if action == "copy":
-        if not out_dir:
-            raise ValueError("复制模式需要指定输出目录")
-        os.makedirs(out_dir, exist_ok=True)
-        base_dir = out_dir          # 目标根：新目录
-    else:
-        action = "move"
-        base_dir = work_dir         # 目标根：待处理文件夹本身
+def _classification_destination(name, is_dir, matcher, invalid):
+    key = (matcher.match if is_dir else matcher.match_file)(name)
+    if key is None:
+        return None, None, "分类表中没有匹配的编号"
+    if key in invalid:
+        return key, None, f"编号「{key}」有不同的重复规则，请修正 Excel"
+    levels = [level for level in matcher.mapping[key] if level]
+    if not levels:
+        return key, None, "该条记录层级均为空"
+    for level in levels:
+        if not valid_component(level):
+            return key, None, f"Excel 目录名称无效：{level}"
+    return key, os.path.join(*levels), f"匹配编号「{key}」"
 
-    mapping = load_classification(excel_path, log=log)
+
+def plan_classify(excel_path, work_dir, mode="both", action="move", out_dir=None, log=print):
+    """Validate Excel classification and compute destinations without writing files."""
+    work_dir, base_dir = operation_roots(work_dir, action, out_dir)
+    mapping, invalid, warnings = _load_classification(excel_path, log)
+    matcher = _ClassificationMatcher(mapping)
     log(f"分类表共 {len(mapping)} 条记录")
-
-    # 建立所需目录
-    needed = {deepest_path(lv) for lv in mapping.values()}
-    needed.discard(None)
-    for rel in sorted(needed):
-        os.makedirs(os.path.join(base_dir, rel), exist_ok=True)
-    log(f"已在 {base_dir} 建立 {len(needed)} 个目标目录")
-
-    category_names = set()
-    for lv in mapping.values():
-        category_names.update(x for x in lv if x)
-
-    # 扫描待处理文件夹顶层（而不是仅按 Excel 行），保证未匹配的也能被发现
-    # 文件夹按名称匹配；文件不限格式，名称中包含编号字符串即匹配（位置不限）
-    SKIP_FILE_PREFIX = ("整理结果报告", "目录清单")
-    SKIP_FILE_NAMES = {"desktop.ini", "thumbs.db"}
-    top_dirs, top_files = [], []
-    for d in sorted(os.listdir(work_dir)):
-        p = os.path.join(work_dir, d)
-        if os.path.isdir(p):
-            if d != FAIL_DIR_NAME and d not in category_names:
-                top_dirs.append(d)
-        elif os.path.isfile(p):
-            if d.startswith(SKIP_FILE_PREFIX) or d.lower() in SKIP_FILE_NAMES:
-                continue
-            top_files.append(d)
-    do_dirs = mode in ("both", "dirs")
-    do_files = mode in ("both", "files")
-    mode_text = {"both": "文件夹+文件", "dirs": "仅文件夹", "files": "仅文件"}.get(mode, mode)
-    action_text = "复制到新目录" if action == "copy" else "移动（在待处理文件夹内整理）"
-    log(f"整理对象：{mode_text}；处理方式：{action_text}")
-    log(f"待处理顶层文件夹 {len(top_dirs)} 个，文件 {len(top_files)} 个")
-
-    records = []  # (名称, 处理结果, 目标位置, 说明)
-    moved = failed = conflict = 0              # 文件夹
-    moved_f = failed_f = conflict_f = 0        # 文件
-    matched_names = set()
-    fail_dir = os.path.join(base_dir, FAIL_DIR_NAME)
-    verb = "复制" if action == "copy" else "移动"
-
-    def _transfer(src, dst, is_dir):
-        if action == "copy":
-            if is_dir:
-                shutil.copytree(src, dst)
-            else:
-                shutil.copy2(src, dst)
-        else:
-            shutil.move(src, dst)
-
-    for name in top_dirs if do_dirs else []:
-        key = match_key(name, mapping)
-        src = os.path.join(work_dir, name)
+    category_roots = {FAIL_DIR_NAME.casefold()}
+    if action == "move":
+        for key, levels in mapping.items():
+            if key not in invalid:
+                level = next((level for level in levels if level), None)
+                if level and valid_component(level):
+                    category_roots.add(level.casefold())
+    items = []
+    matched = set()
+    for item in read_top_level(work_dir, mode, (os.path.realpath(excel_path),)):
+        name = os.path.basename(item.source)
+        if item.is_dir and name.casefold() in category_roots:
+            continue
+        if item.status != "ready":
+            items.append(item)
+            continue
+        key, relative, reason = _classification_destination(name, item.is_dir, matcher, invalid)
         if key is None:
-            # 未匹配 -> 整理失败
-            os.makedirs(fail_dir, exist_ok=True)
-            dst = os.path.join(fail_dir, name)
-            if os.path.exists(dst):
-                records.append((name, f"未匹配-未{verb}", FAIL_DIR_NAME, "整理失败中已存在同名文件夹"))
-                conflict += 1
-                log(f"[冲突] {name}：整理失败文件夹中已存在同名项，未{verb}")
-                continue
-            _transfer(src, dst, is_dir=True)
-            failed += 1
-            records.append((name, f"未匹配-已{verb}到整理失败", FAIL_DIR_NAME, "分类表中没有编号被该名称包含"))
-            log(f"[未匹配] {name} -> {FAIL_DIR_NAME}")
+            destination = os.path.join(base_dir, FAIL_DIR_NAME, name)
+            items.append(replace(item, destination=destination, reason=f"{reason}，归入「{FAIL_DIR_NAME}」",
+                                 category="unmatched"))
             continue
-        matched_names.add(key)
-        note = "" if key == name else f"按完整编号「{key}」匹配"
-        rel = deepest_path(mapping[key])
-        if not rel:
-            records.append((name, f"未{verb}", "", "该条记录层级均为空"))
-            log(f"[跳过] {name}：分类表中层级均为空")
+        matched.add(_classification_key(key))
+        if relative is None:
+            status = "skipped" if not any(mapping[key]) else "invalid"
+            if key in invalid:
+                status = "invalid"
+            items.append(replace(item, status=status, reason=reason))
             continue
-        dst = os.path.join(base_dir, rel, name)
-        if os.path.exists(dst):
-            conflict += 1
-            records.append((name, f"目标冲突-未{verb}", rel, "目标位置已存在同名文件夹"))
-            log(f"[冲突] {name}：目标 {rel} 已存在同名文件夹")
-            continue
-        _transfer(src, dst, is_dir=True)
-        moved += 1
-        records.append((name, f"已{verb}", rel, note))
-        log(f"[{verb}] {name} -> {rel}" + (f"（{note}）" if note else ""))
+        destination = os.path.join(base_dir, relative, name)
+        items.append(replace(item, destination=destination, reason=reason))
 
-    # ---------------- 顶层文件：末尾括号不参与编号识别；纯数字按括号前完整编号精确匹配 ----------------
-    for fn in top_files if do_files else []:
-        stem = os.path.splitext(fn)[0].strip()
-        base = strip_trailing_parenthetical(stem)
-        key = match_file_key(fn, mapping)
-        src = os.path.join(work_dir, fn)
-        if key is None:
-            os.makedirs(fail_dir, exist_ok=True)
-            dst = os.path.join(fail_dir, fn)
-            if os.path.exists(dst):
-                records.append((fn, f"未匹配-未{verb}", FAIL_DIR_NAME, "整理失败中已存在同名文件"))
-                conflict_f += 1
-                log(f"[冲突] {fn}：整理失败文件夹中已存在同名文件，未{verb}")
-                continue
-            _transfer(src, dst, is_dir=False)
-            failed_f += 1
-            records.append((fn, f"未匹配-已{verb}到整理失败", FAIL_DIR_NAME,
-                            "括号前编号不在分类表中" if base != stem else "分类表中没有编号被该文件名包含"))
-            log(f"[未匹配] {fn} -> {FAIL_DIR_NAME}")
+    missing = []
+    seen = set()
+    for key, levels in sorted(mapping.items()):
+        canonical = _classification_key(key)
+        if canonical in matched or canonical in seen or key in invalid:
             continue
-        matched_names.add(key)
-        if base != stem:
-            note = f"按括号前编号「{key}」匹配"
-        else:
-            note = "" if key == stem else f"按完整编号「{key}」匹配"
-        rel = deepest_path(mapping[key])
-        if not rel:
-            records.append((fn, f"未{verb}", "", "该条记录层级均为空"))
-            log(f"[跳过] {fn}：分类表中层级均为空")
+        seen.add(canonical)
+        if valid_component(key) and (os.path.isdir(os.path.join(work_dir, key))
+                                     or key.casefold() in category_roots):
             continue
-        # 直接归入表格中该编号对应的最深层级目录（一级/二级/三级/…），不建编号子文件夹
-        dst_dir = os.path.join(base_dir, rel)
-        dst = os.path.join(dst_dir, fn)
-        if os.path.exists(dst):
-            conflict_f += 1
-            records.append((fn, f"目标冲突-未{verb}", rel, "目标位置已存在同名文件"))
-            log(f"[冲突] {fn}：目标 {rel} 已存在同名文件")
+        valid = all(valid_component(level) for level in levels if level)
+        relative = (deepest_path(levels) or "") if valid else ""
+        if relative and valid_component(key) and os.path.isdir(os.path.join(base_dir, relative, key)):
             continue
-        os.makedirs(dst_dir, exist_ok=True)
-        _transfer(src, dst, is_dir=False)
-        moved_f += 1
-        records.append((fn, f"已{verb}", rel, note))
-        log(f"[{verb}] {fn} -> {rel}" + (f"（{note}）" if note else ""))
+        missing.append((key, relative))
+    return check_plan(Plan("classify", action, work_dir, base_dir, tuple(items), warnings, tuple(missing)))
 
-    missing = 0
-    for key in sorted(set(mapping) - matched_names):
-        if not os.path.isdir(os.path.join(work_dir, key)) and key not in category_names:
-            # 可能在上一轮已移动；仅当分类目录里也没有时记为缺失
-            rel = deepest_path(mapping[key])
-            if rel and os.path.isdir(os.path.join(base_dir, rel, key)):
-                continue
-            missing += 1
-            records.append((key, "源文件夹缺失", deepest_path(mapping[key]) or "", "分类表有记录，但待处理文件夹中不存在"))
-    if missing:
-        log(f"分类表中有 {missing} 条记录在待处理文件夹中找不到对应文件夹（详见报告）")
 
-    # 结果报告
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    report_path = os.path.join(base_dir, f"整理结果报告_{ts}.xlsx")
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "整理结果"
-    ws.append(["原文件夹/文件名", "处理结果", "目标位置", "说明"])
-    for rec in records:
-        ws.append(list(rec))
-    summary = wb.create_sheet("汇总")
-    summary.append(["项目", "数量"])
-    summary.append(["整理对象", mode_text])
-    summary.append(["处理方式", action_text])
-    summary.append([f"成功{verb}文件夹", moved])
-    summary.append([f"成功{verb}文件", moved_f])
-    summary.append([f"未匹配文件夹（{verb}到整理失败）", failed])
-    summary.append([f"未匹配文件（{verb}到整理失败）", failed_f])
-    summary.append([f"冲突未{verb}（文件夹/文件）", f"{conflict} / {conflict_f}"])
-    summary.append(["分类表有记录但源缺失", missing])
-    summary.append(["待处理顶层文件夹数", len(top_dirs)])
-    summary.append(["待处理顶层文件数", len(top_files)])
-    summary.append(["报告生成时间", datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
-    for sheet in (ws, summary):
-        for col_cells in sheet.columns:
-            width = max(len(str(c.value)) if c.value is not None else 0 for c in col_cells)
-            sheet.column_dimensions[col_cells[0].column_letter].width = min(width * 2 + 4, 60)
-    wb.save(report_path)
-    log(f"结果报告已保存：{report_path}")
-    log(f"完成：文件夹{verb} {moved}/未匹配 {failed}/冲突 {conflict}，"
-        f"文件{verb} {moved_f}/未匹配 {failed_f}/冲突 {conflict_f}，源缺失 {missing}")
-    return moved, moved_f, failed, failed_f, conflict, conflict_f, missing, report_path
+def classify(excel_path, work_dir, mode="both", action="move", out_dir=None, log=print):
+    """Run classification and return the existing per-type summary tuple."""
+    plan = plan_classify(excel_path, work_dir, mode, action, out_dir, log)
+    for warning in plan.warnings:
+        log(warning)
+    result = execute_plan(plan, log)
+    matched = [0, 0]
+    unmatched = [0, 0]
+    conflicts = [0, 0]
+    for outcome in result.outcomes:
+        index = 0 if outcome.item.is_dir else 1
+        if outcome.status == "succeeded":
+            counts = unmatched if outcome.item.category == "unmatched" else matched
+            counts[index] += 1
+        elif outcome.status == "conflict":
+            conflicts[index] += 1
+    return (*matched, *unmatched, *conflicts, len(plan.missing), result.report_path)
 
 
 # ---------------------------------------------------------------- 功能二：目录清单
 
 def generate_listing(root_dir, out_xlsx=None, compare_excel=None, log=print):
     import openpyxl
-    root_dir = os.path.abspath(root_dir)
+
+    if not root_dir:
+        raise ValueError("请选择有效的扫描目录")
+    root_dir = os.path.realpath(root_dir)
+    if not os.path.isdir(root_dir):
+        raise ValueError("请选择有效的扫描目录")
     rows = []       # (depth, parts, name, type, size_kb)
     max_depth = 0
     for cur, dirs, files in os.walk(root_dir):
         rel = os.path.relpath(cur, root_dir)
         parts = [] if rel == "." else rel.split(os.sep)
-        for d in sorted(dirs):
+        dirs.sort()
+        for d in dirs:
             p = parts + [d]
             rows.append((len(p), p, d, "文件夹", None))
             max_depth = max(max_depth, len(p))
+        dirs[:] = [d for d in dirs if not is_link_path(os.path.join(cur, d))]
         for fn in sorted(files):
             p = parts + [fn]
             try:
@@ -482,15 +455,28 @@ def generate_listing(root_dir, out_xlsx=None, compare_excel=None, log=print):
             rows.append((len(p), p, fn, "文件", size_kb))
             max_depth = max(max_depth, len(p))
 
-    # 可选：与分类 Excel 比对（编号列 = 原文件夹名）
     mapping = {}
+    invalid = set()
     if compare_excel:
-        mapping = load_classification(compare_excel, log=log)
+        mapping, invalid, warnings = _load_classification(compare_excel, log)
+        matcher = _ClassificationMatcher(mapping)
         log(f"比对分类表 {len(mapping)} 条记录")
+        for warning in warnings:
+            log(warning)
 
-    if not out_xlsx:
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    explicit_output = bool(out_xlsx)
+    if not explicit_output:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         out_xlsx = os.path.join(root_dir, f"目录清单_{ts}.xlsx")
+    else:
+        out_xlsx = os.path.abspath(out_xlsx)
+        if not out_xlsx.lower().endswith(".xlsx"):
+            raise ValueError("目录清单的保存位置必须使用 .xlsx 扩展名")
+    if compare_excel:
+        same_path = os.path.realpath(out_xlsx) == os.path.realpath(compare_excel)
+        existing_alias = os.path.exists(out_xlsx) and os.path.samefile(out_xlsx, compare_excel)
+        if same_path or existing_alias:
+            raise ValueError("目录清单不能覆盖用来比对的分类 Excel")
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -498,60 +484,71 @@ def generate_listing(root_dir, out_xlsx=None, compare_excel=None, log=print):
     header = ["序号", "名称", "类型", "相对路径", "深度"]
     header += [f"第{i}级" for i in range(1, max_depth + 1)]
     header.append("大小(KB)")
-    if mapping:
+    if compare_excel:
         header += ["是否在分类表中", "分类目标"]
     ws.append(header)
 
-    top_names = set()
+    top_total = unmatched = 0
     for i, (depth, parts, name, typ, size_kb) in enumerate(rows, start=1):
         rel = os.path.join(*parts)
         row = [i, name, typ, rel, depth]
         row += [parts[j] if j < len(parts) else "" for j in range(max_depth)]
         row.append(size_kb if size_kb is not None else "")
-        if mapping:
+        if compare_excel:
             if depth == 1 and typ == "文件夹":
-                top_names.add(name)
-                hit = name if name in mapping else None
-                row.append("是" if hit else "否")
-                row.append(deepest_path(mapping[hit]) if hit else "")
+                top_total += 1
+                key, target, reason = _classification_destination(name, True, matcher, invalid)
+                if key is None:
+                    unmatched += 1
+                    row += ["否", ""]
+                elif target is None:
+                    row += ["无有效去向", reason]
+                else:
+                    row += ["是", target]
             else:
                 row += ["", ""]
-        ws.append(row)
+        append_text_row(ws, row)
 
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
     for col_cells in ws.columns:
         width = max(len(str(c.value)) if c.value is not None else 0 for c in col_cells)
         ws.column_dimensions[col_cells[0].column_letter].width = min(width * 2 + 4, 60)
-    wb.save(out_xlsx)
+    save_workbook(wb, out_xlsx, overwrite=explicit_output)
     n_dir = sum(1 for r in rows if r[3] == "文件夹")
     n_file = len(rows) - n_dir
     log(f"清单已保存：{out_xlsx}（文件夹 {n_dir} 个，文件 {n_file} 个）")
-    if mapping:
-        miss = sorted(n for n in top_names if n not in mapping)
-        log(f"顶层文件夹 {len(top_names)} 个，其中 {len(miss)} 个不在分类表中")
+    if compare_excel:
+        log(f"顶层文件夹 {top_total} 个，其中 {unmatched} 个不在分类表中")
     return out_xlsx
 
 
 # ---------------------------------------------------------------- 功能四：按 Excel 批量重命名
 
-def load_rename_map(excel_path, log=print):
-    """读取重命名 Excel，返回 {旧名称: 新名称}。
-    自动识别表头（含"旧/原"的列=旧名称，含"新"的列=新名称）；
-    识别不到表头时按 A 列=旧名称、B 列=新名称（无表头）处理。"""
+def _load_rename_rules(excel_path, log):
     import openpyxl
-    wb = openpyxl.load_workbook(excel_path, data_only=True)
-    last_err = None
-    for ws in wb.worksheets:
+
+    with open(excel_path, "rb") as stream:
+        workbook = openpyxl.load_workbook(stream, data_only=True)
+    try:
+        return _rename_rules(workbook, log)
+    finally:
+        workbook.close()
+
+
+def _rename_rules(workbook, log):
+    for ws in workbook.worksheets:
         header_row = old_col = new_col = None
         for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=10, values_only=True), start=1):
             oc = nc = None
-            for c_idx, v in enumerate(row):
-                cn = _norm(v)
-                if not cn:
+            for c_idx, value in enumerate(row):
+                name = _norm(value)
+                if not name:
                     continue
-                if oc is None and any(k in cn for k in ("旧", "原", "old", "before")):
+                if oc is None and any(key in name for key in ("旧", "原", "old", "before")):
                     oc = c_idx
                     continue
-                if nc is None and any(k in cn for k in ("新", "new", "after")):
+                if nc is None and any(key in name for key in ("新", "new", "after")):
                     nc = c_idx
             if oc is not None and nc is not None:
                 header_row, old_col, new_col = r_idx, oc, nc
@@ -563,535 +560,225 @@ def load_rename_map(excel_path, log=print):
             header = [ws.cell(row=header_row, column=c + 1).value for c in range(ws.max_column)]
             log(f"使用 Sheet「{ws.title}」，表头在第 {header_row} 行："
                 f"旧名称列=「{header[old_col]}」，新名称列=「{header[new_col]}」")
-        mapping = {}
-        for row in ws.iter_rows(min_row=header_row + 1, values_only=True):
+        rules = []
+        for row_index, row in enumerate(ws.iter_rows(min_row=header_row + 1, values_only=True), header_row + 1):
             old = _cell_to_name(row[old_col] if old_col < len(row) else None)
             new = _cell_to_name(row[new_col] if new_col < len(row) else None)
-            if not old or not new:
-                continue
-            mapping[old] = new
-        if mapping:
-            return mapping
-        last_err = "Sheet 中没有有效的重命名记录"
-    raise ValueError(str(last_err) if last_err else "Excel 中没有可用的 Sheet")
+            if old and new:
+                rules.append((old, new, row_index))
+        if rules:
+            return _duplicate_rules(rules, str.casefold)
+    raise ValueError("Excel 中没有有效的重命名记录")
+
+
+def load_rename_map(excel_path, log=print):
+    """读取重命名 Excel，返回 {旧名称: 新名称}。"""
+    mapping, _, warnings = _load_rename_rules(excel_path, log)
+    for warning in warnings:
+        log(warning)
+    return mapping
+
+
+def plan_rename(excel_path, work_dir, mode="dirs", action="move", out_dir=None, log=print):
+    """Validate a bulk rename, including destinations vacated by the same batch."""
+    work_dir, base_dir = operation_roots(work_dir, action, out_dir)
+    mapping, invalid, warnings = _load_rename_rules(excel_path, log)
+    log(f"重命名表共 {len(mapping)} 条记录")
+    lower_index = {key.casefold(): key for key in mapping}
+
+    def lookup(name):
+        return name if name in mapping else lower_index.get(name.casefold())
+
+    items = []
+    for item in read_top_level(work_dir, mode, (os.path.realpath(excel_path),)):
+        if item.status != "ready":
+            items.append(item)
+            continue
+        name = os.path.basename(item.source)
+        stem, suffix = (name, "") if item.is_dir else os.path.splitext(name)
+        key = lookup(stem) or lookup(name)
+        if key is None:
+            items.append(replace(item, status="unmatched", reason="重命名表中无此名称"))
+            continue
+        if key in invalid:
+            items.append(replace(item, status="invalid", reason=f"「{key}」有不同的新名称，请修正重复规则"))
+            continue
+        new = mapping[key]
+        new_name = new if item.is_dir or os.path.splitext(new)[1] else new + suffix
+        if not valid_component(new) or not valid_component(new_name):
+            items.append(replace(item, status="invalid", reason=f"Excel 目标名称无效：{new}"))
+            continue
+        destination = os.path.join(base_dir, new_name)
+        if destination == item.source:
+            items.append(replace(item, destination=destination, status="skipped", reason="名称无需更改"))
+            continue
+        items.append(replace(item, destination=destination, reason=f"匹配旧名称「{key}」"))
+    return check_plan(Plan("rename", action, work_dir, base_dir, tuple(items), warnings))
 
 
 def rename_by_excel(excel_path, work_dir, mode="dirs", action="move", out_dir=None, log=print):
-    """按 Excel（旧名称->新名称）批量重命名。
-    mode: 'dirs' 只重命名子文件夹；'files' 只重命名文件（不限格式）；'both' 两者
-    action: 'move' 原位重命名；'copy' 复制到新目录并用新名称（原位置保留）
-    文件按"去后缀名"匹配旧名称；新名称不带扩展名时保留原扩展名。
-    """
-    import openpyxl
-    if action == "copy":
-        if not out_dir:
-            raise ValueError("复制模式需要指定输出目录")
-        os.makedirs(out_dir, exist_ok=True)
-        base_dir = out_dir
-    else:
-        action = "move"
-        base_dir = work_dir
-
-    mapping = load_rename_map(excel_path, log=log)
-    log(f"重命名表共 {len(mapping)} 条记录")
-    lower_index = {k.lower(): k for k in mapping}
-
-    do_dirs = mode in ("both", "dirs")
-    do_files = mode in ("both", "files")
-    mode_text = {"both": "文件夹+文件", "dirs": "仅文件夹", "files": "仅文件"}.get(mode, mode)
-    action_text = "复制到新目录" if action == "copy" else "移动（原位重命名）"
-    verb = "复制" if action == "copy" else "重命名"
-    log(f"整理对象：{mode_text}；处理方式：{action_text}")
-
-    records = []  # (原名称, 新名称, 处理结果, 说明)
-    ok = unmatched = conflict = 0
-
-    def _lookup(name):
-        if name in mapping:
-            return name
-        return lower_index.get(name.lower())
-
-    if do_dirs:
-        dirs = sorted(d for d in os.listdir(work_dir) if os.path.isdir(os.path.join(work_dir, d)))
-        log(f"待处理子文件夹 {len(dirs)} 个")
-        for name in dirs:
-            key = _lookup(name)
-            if key is None:
-                unmatched += 1
-                records.append((name, "", "未匹配-未处理", "重命名表中无此名称"))
-                log(f"[未匹配] {name}")
-                continue
-            new_name = mapping[key]
-            src = os.path.join(work_dir, name)
-            dst = os.path.join(base_dir, new_name)
-            if os.path.exists(dst):
-                conflict += 1
-                records.append((name, new_name, f"目标冲突-未{verb}", "目标位置已存在同名文件夹"))
-                log(f"[冲突] {name} -> {new_name}：目标已存在")
-                continue
-            if action == "copy":
-                shutil.copytree(src, dst)
-            else:
-                shutil.move(src, dst)
-            ok += 1
-            records.append((name, new_name, f"已{verb}", ""))
-            log(f"[{verb}] {name} -> {new_name}")
-
-    if do_files:
-        files = sorted(f for f in os.listdir(work_dir) if os.path.isfile(os.path.join(work_dir, f)))
-        log(f"待处理文件 {len(files)} 个")
-        for fn in files:
-            stem, ext = os.path.splitext(fn)
-            key = _lookup(stem) or _lookup(fn)  # 先按去后缀名，再按完整文件名
-            if key is None:
-                unmatched += 1
-                records.append((fn, "", "未匹配-未处理", "重命名表中无此名称"))
-                log(f"[未匹配] {fn}")
-                continue
-            new = mapping[key]
-            # 新名称不带扩展名时保留原扩展名；带扩展名则以新名称为准
-            new_name = new if os.path.splitext(new)[1] else new + ext
-            src = os.path.join(work_dir, fn)
-            dst = os.path.join(base_dir, new_name)
-            if os.path.exists(dst):
-                conflict += 1
-                records.append((fn, new_name, f"目标冲突-未{verb}", "目标位置已存在同名文件"))
-                log(f"[冲突] {fn} -> {new_name}：目标已存在")
-                continue
-            if action == "copy":
-                shutil.copy2(src, dst)
-            else:
-                shutil.move(src, dst)
-            ok += 1
-            records.append((fn, new_name, f"已{verb}", ""))
-            log(f"[{verb}] {fn} -> {new_name}")
-
-    # 结果报告
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    report_path = os.path.join(base_dir, f"重命名结果报告_{ts}.xlsx")
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "重命名结果"
-    ws.append(["原名称", "新名称", "处理结果", "说明"])
-    for rec in records:
-        ws.append(list(rec))
-    summary = wb.create_sheet("汇总")
-    summary.append(["项目", "数量"])
-    summary.append(["整理对象", mode_text])
-    summary.append(["处理方式", action_text])
-    summary.append([f"成功{verb}", ok])
-    summary.append(["未匹配（未处理）", unmatched])
-    summary.append(["目标冲突", conflict])
-    summary.append(["报告生成时间", datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
-    for sheet in (ws, summary):
-        for col_cells in sheet.columns:
-            width = max(len(str(c.value)) if c.value is not None else 0 for c in col_cells)
-            sheet.column_dimensions[col_cells[0].column_letter].width = min(width * 2 + 4, 60)
-    wb.save(report_path)
-    log(f"结果报告已保存：{report_path}")
-    log(f"完成：{verb} {ok}，未匹配 {unmatched}，冲突 {conflict}")
-    return ok, unmatched, conflict, report_path
+    """Run Excel renaming and return the existing summary tuple."""
+    plan = plan_rename(excel_path, work_dir, mode, action, out_dir, log)
+    for warning in plan.warnings:
+        log(warning)
+    result = execute_plan(plan, log)
+    unmatched = sum(outcome.status == "unmatched" for outcome in result.outcomes)
+    return result.succeeded, unmatched, result.conflicts, result.report_path
 
 
 # ---------------------------------------------------------------- 功能三：同名文件归组
 
+def plan_group(folder, mode="full", prefix_len=5, exts=None):
+    """Plan grouping of top-level files by stem or prefix."""
+    folder, _ = operation_roots(folder, "move")
+    if mode not in ("full", "prefix"):
+        raise ValueError("归组方式必须是 full 或 prefix")
+    if mode == "prefix" and (not isinstance(prefix_len, int) or prefix_len <= 0):
+        raise ValueError("归组使用的字符数必须是正整数")
+    extensions = {f".{ext.lower().lstrip('.')}" for ext in exts} if exts else set()
+    items = []
+    for item in read_top_level(folder, "files"):
+        name = os.path.basename(item.source)
+        stem, suffix = os.path.splitext(name)
+        if extensions and suffix.lower() not in extensions:
+            continue
+        if item.status != "ready":
+            items.append(item)
+            continue
+        key = (stem if mode == "full" else stem[:prefix_len]).strip()
+        if not valid_component(key):
+            items.append(replace(item, status="invalid", reason="无法得到有效的归组目录名"))
+            continue
+        destination = os.path.join(folder, key, name)
+        items.append(replace(item, destination=destination, reason=f"归入「{key}」"))
+    return check_plan(Plan("group", "move", folder, folder, tuple(items)))
+
+
 def group_files(folder, mode="full", prefix_len=5, exts=None, log=print):
-    """把顶层文件按文件名分组移入同名文件夹。
-    mode='full'   按完整文件名（去扩展名）
-    mode='prefix' 按文件名前 prefix_len 个字符
-    exts: None 表示全部文件；否则为 {'.jpg', '.shp'} 等小写扩展名集合
-    """
-    if exts:
-        exts = {e.lower() if e.startswith(".") else "." + e.lower() for e in exts}
-    files = sorted(f for f in os.listdir(folder) if os.path.isfile(os.path.join(folder, f)))
-    moved = skipped = conflict = 0
-    for fn in files:
-        stem, ext = os.path.splitext(fn)
-        if exts and ext.lower() not in exts:
-            continue
-        key = stem if mode == "full" else stem[:prefix_len]
-        key = key.strip()
-        if not key:
-            skipped += 1
-            log(f"[跳过] {fn}：无法确定分组名")
-            continue
-        dst_dir = os.path.join(folder, key)
-        dst = os.path.join(dst_dir, fn)
-        if os.path.exists(dst):
-            conflict += 1
-            log(f"[冲突] {fn}：{key} 中已存在同名文件，未移动")
-            continue
-        os.makedirs(dst_dir, exist_ok=True)
-        shutil.move(os.path.join(folder, fn), dst)
-        moved += 1
-        log(f"[移动] {fn} -> {key}")
-    log(f"完成：移动 {moved} 个文件，跳过 {skipped}，冲突 {conflict}")
-    return moved, skipped, conflict
+    """Run grouping and return the existing summary tuple."""
+    result = execute_plan(plan_group(folder, mode, prefix_len, exts), log)
+    return result.succeeded, result.skipped - result.conflicts, result.conflicts
 
 
 # ---------------------------------------------------------------- GUI
 
 def run_gui():
-    import tkinter as tk
-    from tkinter import ttk, filedialog, messagebox, scrolledtext
-    try:
-        from tkinterdnd2 import TkinterDnD, DND_FILES
-        RootClass = TkinterDnD.Tk
-        dnd_ok = True
-    except Exception:
-        RootClass = tk.Tk
-        dnd_ok = False
+    from tidy_gui import run_gui as start_desktop
 
-    cfg = load_config()
-    root = RootClass()
-    root.title(APP_NAME)
-    try:
-        root.iconbitmap(default=_resource_path(os.path.join("assets", "icon.ico")))
-    except Exception:
-        pass
-    root.geometry("860x640")
-
-    nb = ttk.Notebook(root)
-    nb.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
-
-    def parse_drop(data):
-        # 拖拽数据可能是 {带空格路径} 或多条；取第一条
-        try:
-            items = root.tk.splitlist(data)
-            return items[0] if items else ""
-        except Exception:
-            return data.strip("{}")
-
-    def make_path_row(parent, row, label, var, is_file, cfg_key):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=3)
-        ent = ttk.Entry(parent, textvariable=var, width=78)
-        ent.grid(row=row, column=1, sticky="ew", padx=4)
-        if cfg.get(cfg_key):
-            var.set(cfg[cfg_key])
-
-        def browse():
-            if is_file:
-                p = filedialog.askopenfilename(title="选择文件",
-                                               filetypes=[("Excel 文件", "*.xlsx *.xlsm *.xls")])
-            else:
-                p = filedialog.askdirectory(title="选择文件夹")
-            if p:
-                var.set(p)
-        ttk.Button(parent, text="浏览…", command=browse).grid(row=row, column=2, padx=2)
-        if dnd_ok:
-            ent.drop_target_register("DND_Files")
-            ent.dnd_bind("<<Drop>>", lambda e, v=var: v.set(parse_drop(e.data)))
-        return ent
-
-    def make_log(parent, row):
-        box = scrolledtext.ScrolledText(parent, height=18, state="disabled")
-        box.grid(row=row, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
-        parent.rowconfigure(row, weight=1)
-
-        def log(msg):
-            def _w():
-                box.configure(state="normal")
-                box.insert(tk.END, str(msg) + "\n")
-                box.see(tk.END)
-                box.configure(state="disabled")
-            box.after(0, _w)
-        return log
-
-    def run_threaded(btn, fn, on_done=None):
-        btn.config(state="disabled")
-
-        def worker():
-            err = None
-            try:
-                fn()
-            except Exception as e:
-                err = e
-                traceback.print_exc()
-            def fin():
-                btn.config(state="normal")
-                if err is not None:
-                    messagebox.showerror("出错", str(err))
-                elif on_done:
-                    on_done()
-            root.after(0, fin)
-        threading.Thread(target=worker, daemon=True).start()
-
-    # ---------------- 选项卡一：按 Excel 分类整理 ----------------
-    tab1 = ttk.Frame(nb, padding=10)
-    nb.add(tab1, text=" 按Excel分类整理 ")
-    tab1.columnconfigure(1, weight=1)
-    excel_var1 = tk.StringVar()
-    dir_var1 = tk.StringVar()
-    make_path_row(tab1, 0, "分类 Excel 文件：", excel_var1, True, "classify_excel")
-    make_path_row(tab1, 1, "待处理文件夹：", dir_var1, False, "classify_dir")
-
-    # 整理对象：对文件夹调整 / 对里面的文件调整（二选一）
-    obj_var = tk.StringVar(value=cfg.get("classify_obj", "dirs"))
-    frm_obj = ttk.LabelFrame(tab1, text="整理对象（二选一）", padding=6)
-    frm_obj.grid(row=2, column=0, columnspan=3, sticky="ew", pady=4)
-    ttk.Radiobutton(frm_obj, text="对文件夹调整（按文件夹名包含编号匹配，移动子文件夹）",
-                    variable=obj_var, value="dirs").grid(row=0, column=0, sticky="w")
-    ttk.Radiobutton(frm_obj, text="对里面的文件调整（忽略末尾重复项括号，不限格式，移动文件）",
-                    variable=obj_var, value="files").grid(row=1, column=0, sticky="w")
-
-    # 处理方式：移动 / 复制到新目录（二选一）
-    act_var = tk.StringVar(value=cfg.get("classify_action", "move"))
-    frm_act = ttk.LabelFrame(tab1, text="处理方式（二选一）", padding=6)
-    frm_act.grid(row=3, column=0, columnspan=3, sticky="ew", pady=4)
-    ttk.Radiobutton(frm_act, text="移动（直接在待处理文件夹内整理，原位置不再保留）",
-                    variable=act_var, value="move").grid(row=0, column=0, sticky="w")
-    ttk.Radiobutton(frm_act, text="复制到新目录（待处理文件夹保持原样，整理结果输出到下面指定的新目录）",
-                    variable=act_var, value="copy").grid(row=1, column=0, sticky="w")
-
-    outdir_var = tk.StringVar()
-    make_path_row(tab1, 4, "新目录（复制时必填）：", outdir_var, False, "classify_outdir")
-
-    tip = ("优先按“146号图斑”的完整编号匹配，年月日、独立年份和末尾重复项括号不参与识别；"
-           "编号不在表中时进入「整理失败」，不再从其他数字中凑匹配")
-    ttk.Label(tab1, text=tip, foreground="#666").grid(row=5, column=0, columnspan=3, sticky="w")
-    log1 = make_log(tab1, 7)
-
-    def start_classify():
-        ep, wd = excel_var1.get().strip(), dir_var1.get().strip()
-        if not os.path.isfile(ep):
-            messagebox.showerror("错误", "请选择有效的分类 Excel 文件")
-            return
-        if not os.path.isdir(wd):
-            messagebox.showerror("错误", "请选择有效的待处理文件夹")
-            return
-        obj = obj_var.get()
-        act = act_var.get()
-        od = outdir_var.get().strip()
-        if act == "copy":
-            if not od:
-                messagebox.showerror("错误", "复制模式请先选择「新目录」")
-                return
-            if os.path.abspath(od) == os.path.abspath(wd):
-                messagebox.showerror("错误", "新目录不能与待处理文件夹相同")
-                return
-        obj_text = "文件夹" if obj == "dirs" else "里面的文件"
-        act_text = "移动（在待处理文件夹内整理）" if act == "move" else f"复制到新目录：{od}"
-        if not messagebox.askyesno("确认", f"整理对象：{obj_text}\n处理方式：{act_text}\n"
-                                           "未匹配的会进入「整理失败」。是否继续？"):
-            return
-        cfg.update({"classify_excel": ep, "classify_dir": wd, "classify_obj": obj,
-                    "classify_action": act, "classify_outdir": od})
-        save_config(cfg)
-
-        def job():
-            log1("=" * 60)
-            log1(f"Excel：{ep}")
-            log1(f"文件夹：{wd}")
-            log1(f"整理对象：{obj_text}；处理方式：{act_text}")
-            res = classify(ep, wd, mode=obj, action=act, out_dir=od or None, log=log1)
-            log1(f"汇总：文件夹 {res[0]}/未匹配 {res[2]}/冲突 {res[4]}；"
-                 f"文件 {res[1]}/未匹配 {res[3]}/冲突 {res[5]}；源缺失 {res[6]}")
-        run_threaded(btn1, job, on_done=lambda: messagebox.showinfo("完成", "分类整理完成，详见日志与结果报告"))
-
-    btn1 = ttk.Button(tab1, text="开始分类整理", command=start_classify)
-    btn1.grid(row=6, column=0, columnspan=3, pady=6)
-
-    # ---------------- 选项卡二：目录清单 ----------------
-    tab2 = ttk.Frame(nb, padding=10)
-    nb.add(tab2, text=" 批量获取文件夹名 ")
-    tab2.columnconfigure(1, weight=1)
-    dir_var2 = tk.StringVar()
-    cmp_var = tk.StringVar()
-    out_var = tk.StringVar()
-    make_path_row(tab2, 0, "要扫描的文件夹：", dir_var2, False, "scan_dir")
-    make_path_row(tab2, 1, "比对 Excel（可空）：", cmp_var, True, "scan_compare")
-    make_path_row(tab2, 2, "清单保存位置（可空）：", out_var, True, "")
-    ttk.Label(tab2, text="递归列出全部子文件夹与文件；填比对 Excel 后会标注每个顶层文件夹的归类去向",
-              foreground="#666").grid(row=3, column=0, columnspan=3, sticky="w")
-    log2 = make_log(tab2, 5)
-
-    def start_scan():
-        wd = dir_var2.get().strip()
-        if not os.path.isdir(wd):
-            messagebox.showerror("错误", "请选择有效的文件夹")
-            return
-        cmp_x = cmp_var.get().strip() or None
-        if cmp_x and not os.path.isfile(cmp_x):
-            messagebox.showerror("错误", "比对 Excel 无效")
-            return
-        out_x = out_var.get().strip() or None
-        cfg.update({"scan_dir": wd, "scan_compare": cmp_var.get().strip()})
-        save_config(cfg)
-
-        def job():
-            log2("=" * 60)
-            log2(f"扫描：{wd}")
-            generate_listing(wd, out_x, cmp_x, log=log2)
-        run_threaded(btn2, job, on_done=lambda: messagebox.showinfo("完成", "目录清单已生成"))
-
-    btn2 = ttk.Button(tab2, text="生成目录清单", command=start_scan)
-    btn2.grid(row=4, column=0, columnspan=3, pady=6)
-
-    # ---------------- 选项卡二·五：批量重命名（按 Excel 旧名称->新名称） ----------------
-    tab2b = ttk.Frame(nb, padding=10)
-    nb.add(tab2b, text=" 批量重命名 ")
-    tab2b.columnconfigure(1, weight=1)
-    excel_var_r = tk.StringVar()
-    dir_var_r = tk.StringVar()
-    make_path_row(tab2b, 0, "重命名 Excel 文件：", excel_var_r, True, "rename_excel")
-    make_path_row(tab2b, 1, "待处理文件夹：", dir_var_r, False, "rename_dir")
-
-    obj_var_r = tk.StringVar(value=cfg.get("rename_obj", "dirs"))
-    frm_obj_r = ttk.LabelFrame(tab2b, text="整理对象（二选一）", padding=6)
-    frm_obj_r.grid(row=2, column=0, columnspan=3, sticky="ew", pady=4)
-    ttk.Radiobutton(frm_obj_r, text="对文件夹调整（只重命名子文件夹名称）",
-                    variable=obj_var_r, value="dirs").grid(row=0, column=0, sticky="w")
-    ttk.Radiobutton(frm_obj_r, text="对里面的文件调整（只重命名文件名称，不限格式）",
-                    variable=obj_var_r, value="files").grid(row=1, column=0, sticky="w")
-
-    act_var_r = tk.StringVar(value=cfg.get("rename_action", "move"))
-    frm_act_r = ttk.LabelFrame(tab2b, text="处理方式（二选一）", padding=6)
-    frm_act_r.grid(row=3, column=0, columnspan=3, sticky="ew", pady=4)
-    ttk.Radiobutton(frm_act_r, text="移动（直接在待处理文件夹内重命名，原名称不再保留）",
-                    variable=act_var_r, value="move").grid(row=0, column=0, sticky="w")
-    ttk.Radiobutton(frm_act_r, text="复制到新目录（待处理文件夹保持原样，用新名称复制到下面指定的新目录）",
-                    variable=act_var_r, value="copy").grid(row=1, column=0, sticky="w")
-
-    outdir_var_r = tk.StringVar()
-    make_path_row(tab2b, 4, "新目录（复制时必填）：", outdir_var_r, False, "rename_outdir")
-
-    tip_r = ("Excel 需两列：一列旧名称、一列新名称（表头含“旧/原”“新”字样可自动识别，"
-             "无表头则按 A列=旧名称、B列=新名称）。文件按去后缀名匹配，新名称不带扩展名时保留原扩展名")
-    ttk.Label(tab2b, text=tip_r, foreground="#666", wraplength=800, justify="left").grid(
-        row=5, column=0, columnspan=3, sticky="w")
-    log_r = make_log(tab2b, 7)
-
-    def start_rename():
-        ep, wd = excel_var_r.get().strip(), dir_var_r.get().strip()
-        if not os.path.isfile(ep):
-            messagebox.showerror("错误", "请选择有效的重命名 Excel 文件")
-            return
-        if not os.path.isdir(wd):
-            messagebox.showerror("错误", "请选择有效的待处理文件夹")
-            return
-        obj = obj_var_r.get()
-        act = act_var_r.get()
-        od = outdir_var_r.get().strip()
-        if act == "copy":
-            if not od:
-                messagebox.showerror("错误", "复制模式请先选择「新目录」")
-                return
-            if os.path.abspath(od) == os.path.abspath(wd):
-                messagebox.showerror("错误", "新目录不能与待处理文件夹相同")
-                return
-        obj_text = "文件夹" if obj == "dirs" else "里面的文件"
-        act_text = "移动（原位重命名）" if act == "move" else f"复制到新目录：{od}"
-        if not messagebox.askyesno("确认", f"整理对象：{obj_text}\n处理方式：{act_text}\n是否继续？"):
-            return
-        cfg.update({"rename_excel": ep, "rename_dir": wd, "rename_obj": obj,
-                    "rename_action": act, "rename_outdir": od})
-        save_config(cfg)
-
-        def job():
-            log_r("=" * 60)
-            log_r(f"Excel：{ep}")
-            log_r(f"文件夹：{wd}")
-            log_r(f"整理对象：{obj_text}；处理方式：{act_text}")
-            res = rename_by_excel(ep, wd, mode=obj, action=act, out_dir=od or None, log=log_r)
-            log_r(f"汇总：成功 {res[0]}，未匹配 {res[1]}，冲突 {res[2]}")
-        run_threaded(btn_r, job, on_done=lambda: messagebox.showinfo("完成", "批量重命名完成，详见日志与结果报告"))
-
-    btn_r = ttk.Button(tab2b, text="开始批量重命名", command=start_rename)
-    btn_r.grid(row=6, column=0, columnspan=3, pady=6)
-
-    # ---------------- 选项卡三：同名文件归组 ----------------
-    tab3 = ttk.Frame(nb, padding=10)
-    nb.add(tab3, text=" 同名文件归组 ")
-    tab3.columnconfigure(1, weight=1)
-    dir_var3 = tk.StringVar()
-    make_path_row(tab3, 0, "文件所在文件夹：", dir_var3, False, "group_dir")
-
-    mode_var = tk.StringVar(value=cfg.get("group_mode", "full"))
-    frm_mode = ttk.LabelFrame(tab3, text="分组方式", padding=6)
-    frm_mode.grid(row=1, column=0, columnspan=3, sticky="ew", pady=4)
-    ttk.Radiobutton(frm_mode, text="按完整文件名（同名不同扩展名归入同一文件夹）",
-                    variable=mode_var, value="full").grid(row=0, column=0, sticky="w")
-    ttk.Radiobutton(frm_mode, text="按文件名前 N 位", variable=mode_var,
-                    value="prefix").grid(row=1, column=0, sticky="w")
-    prefix_var = tk.StringVar(value=str(cfg.get("group_prefix", 5)))
-    ttk.Label(frm_mode, text="N =").grid(row=1, column=1, sticky="e")
-    ttk.Entry(frm_mode, textvariable=prefix_var, width=6).grid(row=1, column=2, sticky="w")
-
-    ext_var = tk.StringVar(value=cfg.get("group_exts", ""))
-    ttk.Label(tab3, text="扩展名过滤：").grid(row=2, column=0, sticky="w", pady=3)
-    ttk.Entry(tab3, textvariable=ext_var, width=40).grid(row=2, column=1, sticky="w", padx=4)
-    ttk.Label(tab3, text="如 jpg,shp；留空=全部文件", foreground="#666").grid(row=2, column=2, sticky="w")
-    log3 = make_log(tab3, 4)
-
-    def start_group():
-        wd = dir_var3.get().strip()
-        if not os.path.isdir(wd):
-            messagebox.showerror("错误", "请选择有效的文件夹")
-            return
-        try:
-            n = max(1, int(prefix_var.get()))
-        except ValueError:
-            messagebox.showerror("错误", "N 必须是正整数")
-            return
-        exts = [e.strip() for e in re.split(r"[,，;；\s]+", ext_var.get()) if e.strip()] or None
-        mode = mode_var.get()
-        if not messagebox.askyesno("确认", f"即将把 {wd} 中的文件按文件名分组移入子文件夹，是否继续？"):
-            return
-        cfg.update({"group_dir": wd, "group_mode": mode, "group_prefix": n,
-                    "group_exts": ext_var.get()})
-        save_config(cfg)
-
-        def job():
-            log3("=" * 60)
-            log3(f"文件夹：{wd}，方式：{'完整文件名' if mode == 'full' else f'前 {n} 位'}，扩展名：{exts or '全部'}")
-            group_files(wd, mode=mode, prefix_len=n, exts=exts, log=log3)
-        run_threaded(btn3, job, on_done=lambda: messagebox.showinfo("完成", "文件归组完成"))
-
-    btn3 = ttk.Button(tab3, text="开始归组", command=start_group)
-    btn3.grid(row=3, column=0, columnspan=3, pady=6)
-
-    if dnd_ok:
-        root.statusbar = ttk.Label(root, text="提示：可直接把文件/文件夹拖入输入框", anchor="w", foreground="#666")
-    else:
-        root.statusbar = ttk.Label(root, text="提示：拖拽组件不可用，请使用浏览按钮", anchor="w", foreground="#666")
-    root.statusbar.pack(side=tk.BOTTOM, fill=tk.X)
-
-    root.mainloop()
+    start_desktop(sys.modules[__name__])
 
 
 # ---------------------------------------------------------------- CLI
 
-def _usage():
-    print("""用法：
-  文件夹整理工具.exe                                   打开图形界面
-  文件夹整理工具.exe classify <分类Excel> <待处理文件夹> [dirs|files|both] [move|copy] [输出目录]
-  文件夹整理工具.exe rename <重命名Excel> <待处理文件夹> [dirs|files|both] [move|copy] [输出目录]
-  文件夹整理工具.exe scan <文件夹> [清单输出.xlsx] [比对Excel]
-  文件夹整理工具.exe group <文件夹> [full|prefix] [N] [扩展名如 jpg,shp]""")
+def _print_preview(kind, plan, as_json):
+    if as_json:
+        print(json.dumps({
+            "version": APP_VERSION,
+            "kind": kind,
+            "output_dir": plan.output_dir,
+            "warnings": list(plan.warnings),
+            "items": [
+                {
+                    "source": item.source,
+                    "destination": item.destination,
+                    "status": item.status,
+                    "reason": item.reason,
+                    "category": item.category,
+                }
+                for item in plan.items
+            ],
+        }, ensure_ascii=True, indent=2))
+        return
+
+    status_labels = {
+        "ready": "可执行",
+        "unmatched": "未匹配",
+        "conflict": "冲突",
+        "skipped": "跳过",
+        "invalid": "无效",
+    }
+    ready = sum(item.status == "ready" for item in plan.items)
+    print(f"试运行预览（dry-run）：共 {len(plan.items)} 项，可执行 {ready} 项。")
+    print(f"输出目录：{plan.output_dir}")
+    for warning in plan.warnings:
+        print(f"[注意] {warning}")
+    for item in plan.items:
+        target = f" → {item.destination}" if item.destination else ""
+        label = status_labels.get(item.status, item.status)
+        print(f"[{label}] {item.source}{target} | {item.reason}")
+
+
+def main(argv=None):
+    import argparse
+    from zipfile import BadZipFile
+
+    from openpyxl.utils.exceptions import InvalidFileException
+
+    if argv is None:
+        argv = sys.argv[1:]
+    if not argv:
+        run_gui()
+        return 0
+
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} {APP_VERSION}")
+    parser.add_argument("--version", action="version", version=f"Folder Tidy Tool {APP_VERSION}")
+    commands = parser.add_subparsers(dest="command", required=True)
+    classify_parser = commands.add_parser("classify", help="按 Excel 分类")
+    rename_parser = commands.add_parser("rename", help="按 Excel 批量重命名")
+    for command_parser, default_mode in ((classify_parser, "both"), (rename_parser, "dirs")):
+        command_parser.add_argument("excel", help="Excel 文件")
+        command_parser.add_argument("folder", help="待处理文件夹")
+        command_parser.add_argument("mode", nargs="?", choices=("dirs", "files", "both"), default=default_mode)
+        command_parser.add_argument("action", nargs="?", choices=("move", "copy"), default="move")
+        command_parser.add_argument("output", nargs="?", help="复制模式的输出目录")
+
+    scan_parser = commands.add_parser("scan", help="导出递归目录清单")
+    scan_parser.add_argument("folder", help="待扫描文件夹")
+    scan_parser.add_argument("output", nargs="?", help="清单保存位置")
+    scan_parser.add_argument("compare_excel", nargs="?", help="分类比对 Excel")
+
+    group_parser = commands.add_parser("group", help="将同名文件移入同一文件夹")
+    group_parser.add_argument("folder", help="待处理文件夹")
+    group_parser.add_argument("mode", nargs="?", choices=("full", "prefix"), default="full")
+    group_parser.add_argument("prefix_length", nargs="?", type=int, default=5)
+    group_parser.add_argument("legacy_extensions", nargs="?", metavar="extensions", help="扩展名（旧式位置参数）")
+    group_parser.add_argument("--extensions", help="扩展名，如 jpg,shp")
+
+    for command_parser in (classify_parser, rename_parser, group_parser):
+        command_parser.add_argument("--dry-run", action="store_true", help="只预览，不写入文件")
+        command_parser.add_argument("--json", action="store_true", help="以 JSON 输出试运行结果")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "scan":
+            generate_listing(args.folder, args.output, args.compare_excel)
+            return 0
+
+        if args.json and not args.dry_run:
+            parser.error("--json 需要与 --dry-run 一起使用")
+        if args.command == "group":
+            if args.extensions is not None and args.legacy_extensions is not None:
+                group_parser.error("请使用 --extensions 或扩展名位置参数其中一种")
+            extension_list = args.extensions or args.legacy_extensions or ""
+            extensions = [part for part in re.split(r"[,，;；\s]+", extension_list) if part]
+            plan = plan_group(args.folder, args.mode, args.prefix_length, extensions)
+        else:
+            planner = plan_classify if args.command == "classify" else plan_rename
+            planning_log = (lambda message: None) if args.json else print
+            plan = planner(args.excel, args.folder, args.mode, args.action, args.output, log=planning_log)
+
+        if args.dry_run:
+            _print_preview(args.command, plan, args.json)
+            return 0
+
+        for warning in plan.warnings:
+            print(f"[注意] {warning}")
+        result = execute_plan(plan)
+        return 1 if result.failed or result.report_error else 0
+    except (OSError, ValueError, BadZipFile, InvalidFileException) as error:
+        print(f"操作失败：{error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    args = sys.argv[1:]
-    if not args:
-        run_gui()
-    elif args[0] == "classify" and len(args) >= 3:
-        classify(args[1], args[2],
-                 mode=args[3] if len(args) > 3 else "both",
-                 action=args[4] if len(args) > 4 else "move",
-                 out_dir=args[5] if len(args) > 5 else None)
-    elif args[0] == "rename" and len(args) >= 3:
-        rename_by_excel(args[1], args[2],
-                        mode=args[3] if len(args) > 3 else "dirs",
-                        action=args[4] if len(args) > 4 else "move",
-                        out_dir=args[5] if len(args) > 5 else None)
-    elif args[0] == "scan" and len(args) >= 2:
-        generate_listing(args[1],
-                         args[2] if len(args) > 2 else None,
-                         args[3] if len(args) > 3 else None)
-    elif args[0] == "group" and len(args) >= 2:
-        mode = args[2] if len(args) > 2 else "full"
-        n = int(args[3]) if len(args) > 3 else 5
-        exts = [e.strip() for e in re.split(r"[,，;；\s]+", args[4]) if e.strip()] if len(args) > 4 else None
-        group_files(args[1], mode=mode, prefix_len=n, exts=exts)
-    else:
-        _usage()
+    sys.exit(main())
